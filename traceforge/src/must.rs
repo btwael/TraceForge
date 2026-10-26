@@ -49,6 +49,7 @@ use crate::summarizable::{
 
 const EXECS: &str = "execs";
 const BLOCKED: &str = "blocked";
+const SUMMARY_EXECS: &str = "summary_execs";
 const EXECS_EST: &str = "execs_est";
 
 macro_rules! cast {
@@ -196,6 +197,7 @@ impl Must {
         let telemetry = Telemetry::new(conf.keep_per_execution_coverage);
         let _ = telemetry.register_counter(&EXECS.to_owned());
         let _ = telemetry.register_counter(&BLOCKED.to_owned());
+        let _ = telemetry.register_counter(&SUMMARY_EXECS.to_owned());
         let _ = telemetry.register_histogram(&EXECS_EST.to_owned());
 
         Self {
@@ -241,6 +243,7 @@ impl Must {
         self.telemetry = Telemetry::default();
         let _ = self.telemetry.register_counter(&EXECS.to_owned());
         let _ = self.telemetry.register_counter(&BLOCKED.to_owned());
+        let _ = self.telemetry.register_counter(&SUMMARY_EXECS.to_owned());
         let _ = self.telemetry.register_histogram(&EXECS_EST.to_owned());
         self.frozen_thread_index_map = None;
         self.thread_index_map.clear();
@@ -388,6 +391,7 @@ impl Must {
         self.telemetry = Telemetry::new(self.config.keep_per_execution_coverage);
         let _ = self.telemetry.register_counter(&EXECS.to_owned());
         let _ = self.telemetry.register_counter(&BLOCKED.to_owned());
+        let _ = self.telemetry.register_counter(&SUMMARY_EXECS.to_owned());
         let _ = self.telemetry.register_histogram(&EXECS_EST.to_owned());
         // Note: frozen_thread_index_map, thread_index_map, next_thread_index,
         // config, rng are intentionally NOT reset — they are either set
@@ -2416,6 +2420,10 @@ impl Must {
         Stats {
             execs: self.telemetry.read_counter(EXECS.into()).unwrap_or(0) as usize,
             block: self.telemetry.read_counter(BLOCKED.into()).unwrap_or(0) as usize,
+            summary_execs: self
+                .telemetry
+                .read_counter(SUMMARY_EXECS.into())
+                .unwrap_or(0) as usize,
             coverage: self.telemetry.coverage.export_aggregate().into(),
             max_graph_events: self.max_graph_events,
         }
@@ -3083,6 +3091,8 @@ impl Must {
             "summary outcome was attributed to the wrong nesting depth"
         );
 
+        // Count each innermost body execution, even if its outcome merges with an earlier one.
+        self.telemetry.counter(SUMMARY_EXECS.to_owned());
         insert_summary_outcome(&mut frame.outcomes, outcome);
 
         self.unstop();

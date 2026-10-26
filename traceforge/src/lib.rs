@@ -82,10 +82,14 @@ pub const FILTERED_THREAD_NAME_PATTERN: &str = "traceforge";
 /// TraceForge exploration statistics.
 #[derive(Default, Clone, Debug)]
 pub struct Stats {
-    /// Number of complete executions explored
+    /// Number of complete application executions explored, excluding summary construction.
     pub execs: usize,
     /// Number of blocked executions explored
     pub block: usize,
+    /// Number of body executions explored to construct summaries before merging outcomes.
+    /// Includes returned, blocked, and assumption-failed bodies; nested completions count once
+    /// for the innermost call being explored.
+    pub summary_execs: usize,
     // Aggregate coverage information
     pub coverage: CoverageInfo,
     /// Maximum number of events across all execution graphs (complete or blocked)
@@ -96,6 +100,7 @@ impl Stats {
     pub(crate) fn add(&mut self, rhs: &Stats) {
         self.execs += rhs.execs;
         self.block += rhs.block;
+        self.summary_execs += rhs.summary_execs;
         self.coverage.merge(&rhs.coverage);
         if rhs.max_graph_events > self.max_graph_events {
             self.max_graph_events = rhs.max_graph_events;
