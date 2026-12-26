@@ -9,7 +9,25 @@ use syn::spanned::Spanned;
 use syn::token::{Comma, PathSep};
 use syn::{DeriveInput, Generics, PathSegment, TypePath};
 
+mod reception;
 mod round;
+
+/// Keep a concrete two-round predicate and generate its symbolic `<name>_policy()`.
+///
+/// The function must return a single boolean expression. Compare the rounds
+/// directly or compare named fields with fields, integer literals or enum
+/// variants. Combine conditions with `&&`, `||`, `!` and boolean constants,
+/// including `const` boolean parameters. Requires TraceForge's `symbolic` feature.
+#[proc_macro_attribute]
+pub fn reception(
+    attr: proc_macro::TokenStream,
+    input: proc_macro::TokenStream,
+) -> proc_macro::TokenStream {
+    syn::parse_macro_input!(attr as syn::parse::Nothing);
+    reception::expand(syn::parse_macro_input!(input as syn::ItemFn))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// Derive a round with one dimension per named field, in declaration order.
 /// A struct named `LeaderRound` gets a `LeaderRoundDim` enum of field selectors.

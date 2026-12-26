@@ -5,6 +5,14 @@
 //! starts a separate verification for each [`Partition`].
 //! [`BlockDriver::run_from`] executes a single block from a [`ProtocolState`].
 //! [`BlockDriver::explore_from`] gathers all completed successors of that block.
+//! [`BlockDriver::explore_partition_dedup`] keeps one copy of each joint
+//! state after each block, including the final block.
+//! [`SummaryExplorer`] additionally reuses the distinct successors of each
+//! exact block and joint input across partitions and passes.
+//! [`SummaryExplorer::with_witnesses`] can enforce a crossing early by
+//! splitting a block's work by the lowest PID that actually crosses it.
+//! With the `symbolic` feature, `#[reception]` can also supply a symbolic
+//! rule for ruling out impossible partitions before running Must.
 //!
 //! A split uses the prefix of the round through the chosen dimension. For an
 //! `(epoch, view, phase)` round, splitting by view groups all phases of an
@@ -17,7 +25,7 @@
 //! the partitions whose longest block contains `k + 1` positions. For example,
 //! `[true, false, true]` belongs to pass 1 and `[true, true, false]` to pass 2.
 //! Each partition starts at the initial round with the full protocol bounds.
-//! There is no global barrier or reuse of states between runs.
+//! Only the summary explorer shares block results between partitions.
 
 mod axis;
 mod backend;
@@ -30,9 +38,13 @@ mod message;
 mod program;
 mod round;
 mod split;
+mod summary;
+#[cfg(feature = "symbolic")]
+mod symbolic;
+mod witness;
 
 pub use axis::Axis;
-pub use block::{Block, BlockDriver, BlockExploration, ProcessState, ProtocolState};
+pub use block::{Block, BlockDriver, BlockExploration, BlockStats, ProcessState, ProtocolState};
 pub use bounds::Bounds;
 pub use collect::{Collect, CollectRequest};
 pub use context::Context;
@@ -41,6 +53,11 @@ pub use message::{Batch, Envelope};
 pub use program::{Entry, Next, Step};
 pub use round::{Round, RoundDimension};
 pub use split::{Partition, PartitionExplorer, PartitionStats, SplitExplorer, SplitStats};
+pub use summary::SummaryExplorer;
+#[cfg(feature = "symbolic")]
+pub use symbolic::{BlockFeasibility, Reception, SymRound};
+#[cfg(feature = "symbolic")]
+pub use traceforge_macros::reception;
 pub use traceforge_macros::{Round, RoundDimension};
 
 /// Stable zero-based index of a process within one driver.

@@ -1,25 +1,72 @@
 use super::{accounting, Block, BlockDriver, Context, Entry, ProtocolState, Round, Step};
-use crate::ksummarization::Partition;
+use crate::ksummarization::{witness, Partition};
 use crate::Config;
+use indexmap::IndexSet;
 use std::fmt::Debug;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
-/// The exits of one block or a sequence of blocks, without deduplication.
+/// Work done by Must over all inputs to one block of a partition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockStats {
+    pub block: Block,
+    /// Number of joint states supplied, including cache hits.
+    pub inputs: usize,
+    /// Inputs answered from a previously computed block summary.
+    pub cache_hits: usize,
+    /// Actual calls to Must. One uncached input may require zero or more plans.
+    pub verifications: usize,
+    /// Verifications that required a particular crossing receiver.
+    pub witness_plans: usize,
+    /// Completed block executions before merging equal states.
+    pub execs: usize,
+    /// States passed to the next block or returned at the final cut.
+    pub retained: usize,
+    pub blocked: usize,
+    pub pruned: usize,
+}
+
+impl BlockStats {
+    /// Number of fresh verifications, each of which can explore many executions.
+    pub fn must_runs(&self) -> usize {
+        self.verifications
+    }
+}
+
+/// The exits and actual exploration work for one block or partition.
 #[derive(Clone, Debug)]
 pub struct BlockExploration<S, R> {
-    /// One PID-ordered joint state per completed execution. Order is unspecified.
+    /// If symbolic analysis ruled out the partition, the absolute boundary
+    /// that cannot be crossed. No blocks were run or counted as pruned.
+    pub impossible_boundary: Option<usize>,
+    /// PID-ordered joint states at the final cut. Order is unspecified.
     pub outcomes: Vec<ProtocolState<S, R>>,
+    /// Total completed Must executions, including intermediate blocks.
+    pub execs: usize,
     /// Locally blocked attempts, including protocol assumptions. A wait in an
     /// isolated block need not be a deadlock of the full protocol.
     pub blocked: usize,
-    /// Attempts rejected because an internal boundary was never crossed.
+    /// Attempts rejected by the crossing mask or a witness requirement.
     pub pruned: usize,
+    /// Per-block counts in execution order.
+    pub blocks: Vec<BlockStats>,
+}
+
+impl<S, R> BlockExploration<S, R> {
+    /// Fresh verifications across all blocks in this result.
+    pub fn must_runs(&self) -> usize {
+        self.blocks.iter().map(BlockStats::must_runs).sum()
+    }
+
+    /// Previously computed summaries used across all blocks in this result.
+    pub fn cache_hits(&self) -> usize {
+        self.blocks.iter().map(|b| b.cache_hits).sum()
+    }
 }
 
 impl<R: Round> BlockDriver<R> {
     /// Explore one block outside the model checker. Each replay starts from a
-    /// fresh copy of the input. Equal exits remain separate so their multiplicity
-    /// is preserved when a later block is explored.
+    /// fresh copy of the input. Equal exits remain separate.
     pub fn explore_from<S, M>(
         &self,
         config: Config,
@@ -34,33 +81,16 @@ impl<R: Round> BlockDriver<R> {
         S: Clone + Debug + PartialEq + Send + 'static,
         M: Clone + Debug + PartialEq + Send + 'static,
     {
-        self.validate(&initial, &block);
-        let driver = self.clone();
-        let initial = Mutex::new(initial);
-        let outcomes = Arc::new(Mutex::new(Vec::new()));
-        let exits = outcomes.clone();
         let step = Arc::new(step);
-        let (stats, pruned) = accounting::verify_runs(&config, false, move || {
-            let input = initial.lock().unwrap().clone();
-            let step = step.clone();
-            let exit = driver.run_from(input, block.clone(), move |s, r, entry, ctx| {
-                step(s, r, entry, ctx)
-            });
-            exits.lock().unwrap().push(exit);
-        });
-        let outcomes = std::mem::take(&mut *outcomes.lock().unwrap());
-        debug_assert_eq!(stats.execs, outcomes.len());
-        BlockExploration {
-            outcomes,
-            blocked: stats.block - pruned,
-            pruned,
-        }
+        self.compose(initial, &[block], |inputs, work| {
+            self.verify_inputs::<Vec<_>, _, _>(&config, inputs, work, &step, None)
+        })
     }
 
-    /// Compose an entire partition without caching. Each predecessor execution
-    /// starts its own verification of the next block. Iteration limits, message
-    /// loss budgets and named choice histories are local to those verifications.
-    /// Use the full-program explorer to classify global deadlocks.
+    /// Compose an entire partition without merging equal states. Each predecessor
+    /// execution starts its own verification of the next block. Iteration limits,
+    /// message loss budgets and named choice histories are local to those
+    /// verifications. Use the full-program explorer to classify global deadlocks.
     pub fn explore_partition<S, M>(
         &self,
         config: Config,
@@ -75,35 +105,148 @@ impl<R: Round> BlockDriver<R> {
         S: Clone + Debug + PartialEq + Send + 'static,
         M: Clone + Debug + PartialEq + Send + 'static,
     {
+        let step = Arc::new(step);
+        self.compose(initial, self.blocks(partition), |inputs, work| {
+            self.verify_inputs::<Vec<_>, _, _>(&config, inputs, work, &step, None)
+        })
+    }
+
+    /// Like [`Self::explore_partition`], merging equal joint states at each
+    /// block exit. Each retained state starts one verification of the next
+    /// block. Final states are unique within this partition.
+    ///
+    /// Equality includes every PID's state, full round and termination status.
+    /// Use this for reachability when those fields determine future behavior.
+    /// Path multiplicities are discarded. No states are reused across cuts,
+    /// partitions or passes.
+    pub fn explore_partition_dedup<S, M>(
+        &self,
+        config: Config,
+        initial: ProtocolState<S, R>,
+        partition: &Partition,
+        step: impl Fn(&mut S, R, Entry<R, M>, &mut Context<S, R, M>) -> Step<S, R, M>
+            + Send
+            + Sync
+            + 'static,
+    ) -> BlockExploration<S, R>
+    where
+        S: Clone + Debug + Eq + Hash + Send + 'static,
+        M: Clone + Debug + PartialEq + Send + 'static,
+    {
+        let step = Arc::new(step);
+        self.compose(initial, self.blocks(partition), |inputs, work| {
+            self.verify_inputs::<IndexSet<_>, _, _>(&config, inputs, work, &step, None)
+        })
+    }
+
+    pub(in crate::ksummarization) fn blocks<'a>(&self, partition: &'a Partition) -> &'a [Block] {
         assert_eq!(
             partition.mask().len(),
             self.axis.size() - 1,
             "partition and axis sizes differ"
         );
-        let step = Arc::new(step);
+        partition.blocks()
+    }
+
+    pub(in crate::ksummarization) fn compose<S>(
+        &self,
+        initial: ProtocolState<S, R>,
+        blocks: &[Block],
+        mut expand: impl FnMut(Vec<ProtocolState<S, R>>, &mut BlockStats) -> Vec<ProtocolState<S, R>>,
+    ) -> BlockExploration<S, R> {
+        self.validate(&initial, &blocks[0]);
         let mut outcomes = vec![initial];
-        let mut blocked = 0;
-        let mut pruned = 0;
-        for block in partition.blocks() {
-            let mut next = Vec::new();
-            for state in outcomes {
-                let step = step.clone();
-                let result = self.explore_from(
-                    config.clone(),
-                    state,
-                    block.clone(),
-                    move |s, r, entry, ctx| step(s, r, entry, ctx),
-                );
-                next.extend(result.outcomes);
-                blocked += result.blocked;
-                pruned += result.pruned;
-            }
-            outcomes = next;
+        let mut counts = Vec::with_capacity(blocks.len());
+
+        for block in blocks {
+            let mut work = BlockStats {
+                block: block.clone(),
+                inputs: outcomes.len(),
+                ..BlockStats::default()
+            };
+            outcomes = expand(outcomes, &mut work);
+            work.retained = outcomes.len();
+            counts.push(work);
         }
         BlockExploration {
+            impossible_boundary: None,
             outcomes,
-            blocked,
-            pruned,
+            execs: counts.iter().map(|b| b.execs).sum(),
+            blocked: counts.iter().map(|b| b.blocked).sum(),
+            pruned: counts.iter().map(|b| b.pruned).sum(),
+            blocks: counts,
         }
+    }
+
+    // Collect on completion to avoid buffering duplicate executions. Ordinary
+    // exploration shares one collector across a cut. A summary uses one per key.
+    pub(in crate::ksummarization) fn verify_inputs<Exits, S, M>(
+        &self,
+        config: &Config,
+        inputs: impl IntoIterator<Item = ProtocolState<S, R>>,
+        work: &mut BlockStats,
+        step: &Arc<
+            impl Fn(&mut S, R, Entry<R, M>, &mut Context<S, R, M>) -> Step<S, R, M>
+                + Send
+                + Sync
+                + 'static
+                + ?Sized,
+        >,
+        pivot: Option<witness::Pivot<R>>,
+    ) -> Vec<ProtocolState<S, R>>
+    where
+        S: Clone + Debug + PartialEq + Send + 'static,
+        M: Clone + Debug + PartialEq + Send + 'static,
+        Exits: Default
+            + Extend<ProtocolState<S, R>>
+            + IntoIterator<Item = ProtocolState<S, R>>
+            + Send
+            + 'static,
+    {
+        let exits = Arc::new(Mutex::new(Exits::default()));
+        let block = work.block.clone();
+        let mut verify = |input: ProtocolState<S, R>, plan: Option<witness::Plan<R>>| {
+            work.verifications += 1;
+            work.witness_plans += usize::from(plan.is_some());
+            let initial = Mutex::new(input);
+            let driver = self.clone();
+            let step = step.clone();
+            let block = block.clone();
+            let output = exits.clone();
+            let (stats, pruned) = accounting::verify_runs(config, false, move || {
+                let state = initial.lock().unwrap().clone();
+                let step = step.clone();
+                let tracker = plan.map(|p| Arc::new(witness::Replay::new(p)));
+                let worker = tracker.clone();
+                let exit = driver.run_from(state, block.clone(), move |s, r, entry, ctx| {
+                    let Some(guard) = &worker else {
+                        return step(s, r, entry, ctx);
+                    };
+                    let pid = ctx.pid();
+                    if !guard.allows_entry(pid, r, &entry) {
+                        return Step::Return;
+                    }
+                    guard.restrict(pid, r, step(s, r, entry, ctx))
+                });
+                if let Some(guard) = tracker {
+                    guard.finish();
+                }
+                output.lock().unwrap().extend(std::iter::once(exit));
+            });
+            work.execs += stats.execs;
+            work.blocked += stats.block - pruned;
+            work.pruned += pruned;
+        };
+        for input in inputs {
+            if let Some(pivot) = pivot {
+                for plan in pivot.plans(&self.axis, &block, &input) {
+                    verify(input.clone(), Some(plan));
+                }
+            } else {
+                verify(input, None);
+            }
+        }
+        let retained = std::mem::take(&mut *exits.lock().unwrap());
+        retained.into_iter().collect()
     }
 }

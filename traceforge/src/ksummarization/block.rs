@@ -8,7 +8,7 @@
 mod explore;
 mod state;
 
-pub use explore::BlockExploration;
+pub use explore::{BlockExploration, BlockStats};
 pub use state::{ProcessState, ProtocolState};
 
 use super::{backend, split::accounting, Axis, Context, Entry, Next, Round, Status, Step};

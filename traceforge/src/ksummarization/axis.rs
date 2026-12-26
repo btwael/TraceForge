@@ -40,6 +40,11 @@ impl<R: Round> Axis<R> {
         self.size
     }
 
+    #[cfg(feature = "symbolic")]
+    pub(super) fn prefix_len(&self) -> usize {
+        self.last + 1
+    }
+
     /// The zero-based lexicographic rank of the selected prefix.
     ///
     /// # Panics

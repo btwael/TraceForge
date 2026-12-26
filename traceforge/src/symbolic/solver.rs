@@ -30,26 +30,30 @@ impl SymbolicSolver {
         self.solver.reset();
     }
 
-    pub(crate) fn sat_with(&self, expr: &SymExpr) -> bool {
-        let b = self.compile_bool(expr);
+    // Static analyses can conservatively keep a candidate on Unknown.
+    // Concolic evaluation still requires a definitive answer for each branch.
+    pub(crate) fn check_with(&self, expr: &SymExpr) -> z3::SatResult {
+        self.check_bool(&self.compile_bool(expr))
+    }
+
+    fn check_bool(&self, b: &Bool) -> z3::SatResult {
         self.solver.push();
-        self.solver.assert(&b);
-        let is_sat = self.is_sat();
+        self.solver.assert(b);
+        let result = self.solver.check();
         self.solver.pop(1);
-        is_sat
+        result
+    }
+
+    pub(crate) fn sat_with(&self, expr: &SymExpr) -> bool {
+        Self::require_decision(self.check_with(expr))
     }
 
     pub(crate) fn sat_with_not(&self, expr: &SymExpr) -> bool {
-        let b = self.compile_bool(expr);
-        self.solver.push();
-        self.solver.assert(&b.not());
-        let is_sat = self.is_sat();
-        self.solver.pop(1);
-        is_sat
+        Self::require_decision(self.check_bool(&self.compile_bool(expr).not()))
     }
 
-    pub(crate) fn is_sat(&self) -> bool {
-        match self.solver.check() {
+    fn require_decision(result: z3::SatResult) -> bool {
+        match result {
             z3::SatResult::Sat => true,
             z3::SatResult::Unsat => false,
             z3::SatResult::Unknown => panic!("Z3 returned unknown for symbolic constraint"),

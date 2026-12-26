@@ -1,5 +1,6 @@
 use super::super::{Outcome, Pid, Round, Status};
 use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
 
 /// A process at a step boundary. While ready, `round` is the next round to
 /// execute. For a stopped process it is the last in-bounds round.
@@ -9,6 +10,15 @@ pub struct ProcessState<S, R> {
     pub round: R,
     /// `None` while ready, or the permanent reason this process stopped.
     pub status: Option<Status>,
+}
+
+impl<S: Hash, R: Hash> Hash for ProcessState<S, R> {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        self.state.hash(hasher);
+        self.round.hash(hasher);
+        // Status is a fieldless enum. Keep all three cases distinct, including ready.
+        self.status.map(|s| std::mem::discriminant(&s)).hash(hasher);
+    }
 }
 
 #[cfg(feature = "print_vals_custom")]
@@ -22,7 +32,7 @@ impl<S: Debug, R: Debug> std::fmt::Display for ProcessState<S, R> {
 ///
 /// Each ready process is poised to enter its next step normally. A checkpoint
 /// does not represent a suspended inbox or an arbitrary point within a step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProtocolState<S, R> {
     pub processes: Vec<ProcessState<S, R>>,
 }
