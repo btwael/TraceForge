@@ -59,7 +59,7 @@ impl<R: Round> Bounds<R> {
         self.contains_indices(&round.indices())
     }
 
-    fn contains_indices(&self, indices: &[usize]) -> bool {
+    pub(super) fn contains_indices(&self, indices: &[usize]) -> bool {
         indices.len() == self.limits.len()
             && indices.iter().zip(&self.limits).all(|(i, limit)| i < limit)
     }
