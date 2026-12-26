@@ -9,6 +9,29 @@ use syn::spanned::Spanned;
 use syn::token::{Comma, PathSep};
 use syn::{DeriveInput, Generics, PathSegment, TypePath};
 
+mod round;
+
+/// Derive a round with one dimension per named field, in declaration order.
+/// A struct named `LeaderRound` gets a `LeaderRoundDim` enum of field selectors.
+/// The first field is the outermost dimension. The generated index order
+/// is also the order of the coordinates in each message's vector tag.
+#[proc_macro_derive(Round)]
+pub fn derive_round(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    round::derive_round(syn::parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive a finite round dimension from a nonempty enum of unit variants.
+/// Use implicit discriminants so that derived ordering agrees with the
+/// zero-based positions of the phases.
+#[proc_macro_derive(RoundDimension)]
+pub fn derive_round_dimension(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    round::derive_round_dimension(syn::parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 struct MsgTypes {
     types: Vec<MsgVariant>,
 }

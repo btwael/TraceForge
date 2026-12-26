@@ -1,4 +1,7 @@
 // #![doc = include_str!("../../README.md")]
+// The round derives use the same path inside this crate and in user protocols.
+extern crate self as traceforge;
+
 pub mod channel;
 mod cons;
 pub mod coverage;
@@ -15,6 +18,7 @@ pub mod future;
 // mod experimental_runtimes;
 mod identifier;
 mod indexed_map;
+pub mod ksummarization;
 pub mod loc;
 pub mod monitor_types;
 pub mod msg;
