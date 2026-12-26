@@ -7,21 +7,11 @@ use std::time::{Duration, Instant};
 type Joint = ProtocolState<State, LeaderRound>;
 type Exploration = BlockExploration<State, LeaderRound>;
 
-// A graph satisfying several possible crossings must still count only once.
-fn completed(result: &Exploration) -> (usize, Vec<(Block, usize)>) {
-    let blocks = result
-        .blocks
-        .iter()
-        .map(|b| (b.block.clone(), b.execs))
-        .collect();
-    (result.execs, blocks)
-}
-
 #[derive(Default)]
 struct Totals {
     elapsed: Duration,
     must_runs: usize,
-    witness_plans: usize,
+    crossing_plans: usize,
     cache_hits: usize,
     execs: usize,
     blocked: usize,
@@ -33,13 +23,7 @@ struct Totals {
 }
 
 impl Totals {
-    fn record(
-        &mut self,
-        mode: &str,
-        part: &Partition,
-        result: Exploration,
-        show_witness: bool,
-    ) -> HashSet<Joint> {
+    fn record(&mut self, mode: &str, part: &Partition, result: Exploration) -> HashSet<Joint> {
         if let Some(b) = result.impossible_boundary {
             self.skipped += 1;
             println!(
@@ -49,19 +33,16 @@ impl Totals {
             );
         }
         for b in &result.blocks {
-            self.witness_plans += b.witness_plans;
-            let extra = if show_witness {
-                format!(" {:>7} {:>7}", b.witness_plans, b.must_runs())
-            } else {
-                String::new()
-            };
+            self.crossing_plans += b.crossing_plans;
             println!(
-                "{mode:<6} {:>2}  {:>3}..{:<3} {:>8} {:>6} {:>10} {:>10} {:>8} {:>8}{extra}",
+                "{mode:<6} {:>2}  {:>3}..{:<3} {:>8} {:>6} {:>7} {:>7} {:>10} {:>10} {:>8} {:>8}",
                 part.k(),
                 b.block.start,
                 b.block.end,
                 b.inputs,
                 b.cache_hits,
+                b.crossing_plans,
+                b.must_runs(),
                 b.execs,
                 b.retained,
                 b.blocked,
@@ -91,8 +72,8 @@ impl Totals {
     }
 
     fn print(&self, setting: &str, mode: &str) {
-        println!("{setting} {mode}   {} Must runs, {} completed block executions, {} blocked, {} pruned, {} attempts, {:.3}s exploring",
-            self.must_runs, self.execs, self.blocked, self.pruned, self.attempts(), self.elapsed.as_secs_f64());
+        println!("{setting} {mode}   {} crossing plans, {} Must runs, {} completed block executions, {} blocked, {} pruned, {} attempts, {:.3}s exploring",
+            self.crossing_plans, self.must_runs, self.execs, self.blocked, self.pruned, self.attempts(), self.elapsed.as_secs_f64());
         println!(
             "            {} final outcomes across partitions, {} distinct joint final states",
             self.retained,
@@ -138,19 +119,12 @@ pub(super) fn run<const STRICT: bool>(
         )
     };
     let mut summaries = options.summarize.then(new_table);
-    let mut reference = (options.compare && (options.prune || options.witness)).then(new_table);
+    let mut reference = (options.compare && options.prune).then(new_table);
     #[cfg(feature = "symbolic")]
     if options.prune {
-        let prune = |s: SummaryExplorer<_, _, _>| s.with_reception(accepts_policy::<STRICT>());
-        summaries = summaries.map(prune);
-        if options.witness {
-            reference = reference.map(prune);
-        }
+        summaries = summaries.map(|s| s.with_reception(accepts_policy::<STRICT>()));
     }
-    let setting = if options.witness {
-        summaries = summaries.map(SummaryExplorer::with_witnesses);
-        "Witness"
-    } else if options.prune {
+    let setting = if options.prune {
         "Prune"
     } else if options.summarize {
         "Reuse"
@@ -164,13 +138,8 @@ pub(super) fn run<const STRICT: bool>(
     if options.summarize {
         println!("Boundary deduplication enabled. Reuse applies across partitions and passes.");
     }
-    let extra = if options.witness {
-        "   Plans    Runs"
-    } else {
-        ""
-    };
     println!(
-        "{setting:<7} k     Block   Inputs   Hits  Completed   Retained  Blocked   Pruned{extra}"
+        "{setting:<7} k     Block   Inputs   Hits   Plans    Runs  Completed   Retained  Blocked   Pruned"
     );
     for k in passes {
         for part in explorer.partitions(k) {
@@ -185,7 +154,6 @@ pub(super) fn run<const STRICT: bool>(
                     step::<STRICT>,
                 )
             };
-            let mut expected_counts = None;
             let baseline = if !enabled || options.compare {
                 let start = Instant::now();
                 let result = if let Some(table) = &mut reference {
@@ -196,10 +164,7 @@ pub(super) fn run<const STRICT: bool>(
                     driver.explore_partition(config.clone(), initial.clone(), &part, step::<STRICT>)
                 };
                 off.elapsed += start.elapsed();
-                if options.witness {
-                    expected_counts = Some(completed(&result));
-                }
-                Some(off.record("off", &part, result, options.witness))
+                Some(off.record("off", &part, result))
             } else {
                 None
             };
@@ -210,14 +175,7 @@ pub(super) fn run<const STRICT: bool>(
                     None => dedup(),
                 };
                 on.elapsed += start.elapsed();
-                if let Some(expected) = expected_counts {
-                    assert_eq!(
-                        completed(&result),
-                        expected,
-                        "different completed counts for {part:?}"
-                    );
-                }
-                let states = on.record("on", &part, result, options.witness);
+                let states = on.record("on", &part, result);
                 if let Some(expected) = baseline {
                     assert_eq!(states, expected, "different final states for {part:?}");
                 }
@@ -229,9 +187,6 @@ pub(super) fn run<const STRICT: bool>(
     }
     if enabled || options.compare {
         on.print(setting, "on ");
-    }
-    if options.witness {
-        println!("{} witness plans", on.witness_plans);
     }
     if let Some(table) = summaries {
         #[cfg(feature = "symbolic")]
@@ -248,14 +203,7 @@ pub(super) fn run<const STRICT: bool>(
             table.len()
         );
     }
-    if options.compare && options.witness {
-        println!("Same joint final states in every partition. Completed counts match per partition and block.");
-        println!(
-            "Change with witnesses = {:+} Must runs, {:+} attempts",
-            on.must_runs as i128 - off.must_runs as i128,
-            on.attempts() as i128 - off.attempts() as i128,
-        );
-    } else if options.compare {
+    if options.compare {
         println!(
             "Same joint final states in every partition. {} completed block executions and {} attempts saved.",
             off.execs as i128 - on.execs as i128,
@@ -269,6 +217,23 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn agreement_checks_earlier_ballots_even_when_current_leaders_match() {
+        let mut states = [
+            State {
+                leader: Some(2),
+                log: vec![(1, 0), (2, 2)],
+            },
+            State {
+                leader: Some(2),
+                log: vec![(2, 2)],
+            },
+        ];
+        assert!(agreement(states.iter()));
+        states[1].log.insert(0, (1, 1));
+        assert!(!agreement(states.iter()));
+    }
 
     #[test]
     fn one_ballot_phase_blocks_preserve_all_joint_final_states() {
@@ -300,18 +265,15 @@ mod tests {
         let explorer = SplitExplorer::new(N, bounds).split_by(LeaderRoundDim::Phase);
         let driver = BlockDriver::new(explorer.axis().clone());
         let initial = Joint::initial(N, init);
-        let mut witnesses = SummaryExplorer::new(
+        let mut summaries = SummaryExplorer::new(
             driver.clone(),
             config.clone(),
             initial.clone(),
             step::<false>,
-        )
-        .with_witnesses();
+        );
         let mut plain_counts = HashMap::<Joint, usize>::new();
         let mut all_distinct = HashSet::new();
-        for (k, completed, terminal, unique, pruned) in
-            [(0, 3604, 3581, 80, 0), (1, 1176, 1176, 24, 3581)]
-        {
+        for (k, completed, terminal, unique) in [(0, 3604, 3581, 80), (1, 1176, 1176, 24)] {
             let part = explorer.partitions(k).next().unwrap();
             let plain =
                 driver.explore_partition(config.clone(), initial.clone(), &part, step::<false>);
@@ -321,35 +283,26 @@ mod tests {
                 &part,
                 step::<false>,
             );
-            for result in [&plain, &dedup] {
-                assert_eq!(
-                    (result.execs, result.blocked, result.pruned),
-                    (completed, 0, pruned)
-                );
+            let summary = summaries.explore_partition(&part);
+            for result in [&plain, &dedup, &summary] {
+                assert_eq!(result.execs, completed);
                 if k == 0 {
-                    // Every New exit is distinct, so neither mode skips any Ack work.
+                    // Every New exit is distinct, so all modes explore every Ack input.
                     assert_eq!(
                         (result.blocks[0].retained, result.blocks[1].inputs),
                         (23, 23)
                     );
+                } else {
+                    // Any of the three processes can receive across this boundary.
+                    assert_eq!(result.blocks[0].crossing_plans, N);
                 }
             }
             assert_eq!(plain.outcomes.len(), terminal);
-            assert_eq!(dedup.outcomes.len(), unique);
-            let optimized = witnesses.explore_partition(&part);
-            assert_eq!(optimized.execs, completed);
-            assert_eq!(
-                optimized.outcomes.iter().collect::<HashSet<_>>(),
-                dedup.outcomes.iter().collect::<HashSet<_>>()
-            );
-            if k == 1 {
-                assert_eq!(optimized.blocks[0].witness_plans, N);
-                assert!(optimized.pruned + optimized.blocked < pruned);
+            let expected = plain.outcomes.iter().collect::<HashSet<_>>();
+            for result in [&dedup, &summary] {
+                assert_eq!(result.outcomes.len(), unique);
+                assert_eq!(result.outcomes.iter().collect::<HashSet<_>>(), expected);
             }
-            assert_eq!(
-                plain.outcomes.iter().collect::<HashSet<_>>(),
-                dedup.outcomes.iter().collect::<HashSet<_>>()
-            );
             for joint in plain.outcomes {
                 *plain_counts.entry(joint).or_default() += 1;
             }

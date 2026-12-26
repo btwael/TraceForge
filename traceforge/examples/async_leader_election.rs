@@ -8,25 +8,24 @@
 //!     cargo run -p traceforge --example async_leader_election -- 1 --blocks --dedup
 //!     cargo run -p traceforge --example async_leader_election -- 1 --compare
 //!     cargo run --release -p traceforge --example async_leader_election -- 1 --summarize
-//!     cargo run -p traceforge --example async_leader_election -- 1 --witness --compare
+//!     cargo run -p traceforge --example async_leader_election -- 1 --summarize --compare
 //!     cargo run -p traceforge --features symbolic --example async_leader_election -- 1 --plan
 //!     cargo run -p traceforge --features symbolic --example async_leader_election -- 1 --prune --compare
-//!     cargo run -p traceforge --features symbolic --example async_leader_election -- 1 --prune --witness --compare
 //!
 //! The optional argument bounds absolute ballots. Start with one because two
 //! already have over 22 million maximal graphs. By default a listener can
 //! adopt a future New or Ack. With --strict it requires exactly its own round.
 //! --split runs all exact passes on the phase axis. --pass k runs only
 //! partitions whose longest block contains k + 1 consecutive phases.
-//! --blocks explores one block at a time. --dedup merges equal joint exits
-//! at each cut. --compare checks both modes against each other, per partition.
+//! --blocks explores one block at a time. The explorer plans which processes
+//! receive across required boundaries. --dedup merges equal joint exits at
+//! each cut. --compare checks both modes against each other, per partition.
 //! --summarize enables deduplication and shares exact block summaries across
 //! partitions and passes. Add --compare to compare against deduplication alone.
+//! Each process logs absolute ballot numbers, so summaries must preserve them.
 //! With the symbolic feature, --plan only checks the reception rules in Z3.
 //! --prune enables summaries and skips impossible partitions. With --prune,
 //! --compare also runs the unpruned summary explorer as a reference.
-//! --witness enables summaries with crossing witnesses. Its --compare checks
-//! the same partitions without witnesses, applying --prune to both modes.
 
 use traceforge::ksummarization::*;
 use traceforge::{nondet, verify, Config};
@@ -139,7 +138,6 @@ struct Options {
     blocks: bool,
     dedup: bool,
     summarize: bool,
-    witness: bool,
     prune: bool,
     plan: bool,
     compare: bool,
@@ -148,7 +146,7 @@ struct Options {
 fn election<const STRICT: bool>(ballots: usize, options: Options) {
     let by_block = options.blocks || options.dedup || options.summarize || options.compare;
     // Print per-block totals instead of restarting the progress counter
-    // for each input or witness plan.
+    // for each input or crossing plan.
     let config = if by_block {
         Config::builder().with_progress_report(usize::MAX).build()
     } else {
@@ -204,9 +202,9 @@ fn main() {
             "--blocks" => options.blocks = true,
             "--dedup" => options.dedup = true,
             "--summarize" => options.summarize = true,
-            "--witness" => {
-                options.summarize = true;
-                options.witness = true;
+            "--abstract-rounds" => {
+                eprintln!("--abstract-rounds cannot translate absolute ballot numbers in election logs. Use --summarize for exact reuse.");
+                std::process::exit(2);
             }
             "--prune" | "--plan" => {
                 if !cfg!(feature = "symbolic") {
@@ -228,7 +226,7 @@ fn main() {
             }
             _ => {
                 ballots = arg.parse().expect(
-                    "expected ballots, --strict, --split, --pass k, --blocks, --dedup, --summarize, --witness, --plan, --prune or --compare",
+                    "expected ballots, --strict, --split, --pass k, --blocks, --dedup, --summarize, --plan, --prune or --compare",
                 )
             }
         }

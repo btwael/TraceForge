@@ -40,7 +40,6 @@ impl<R: Round> Axis<R> {
         self.size
     }
 
-    #[cfg(feature = "symbolic")]
     pub(super) fn prefix_len(&self) -> usize {
         self.last + 1
     }

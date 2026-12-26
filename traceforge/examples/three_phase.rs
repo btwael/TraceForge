@@ -114,8 +114,10 @@ fn compare() -> Vec<BlockStats> {
     let mut finals = HashSet::new();
 
     println!("A = Load, B = Update, C = Refresh. Unordered channels. Both modes deduplicate joint states.");
-    println!("Paired counts show reuse off/on. Each cache miss starts one Must run.");
-    println!("k  Partition  Block  Inputs  Hits  Misses  Completed  Blocked  Pruned  Exits");
+    println!(
+        "Paired counts show reuse off/on. A cache miss can require several receiver assignments."
+    );
+    println!("k  Partition  Block  Inputs  Hits    Runs  Completed  Blocked  Pruned  Exits");
     for k in 0..explorer.axis().size() {
         for part in explorer.partitions(k) {
             let label = part

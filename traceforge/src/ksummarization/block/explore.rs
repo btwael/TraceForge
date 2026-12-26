@@ -1,5 +1,9 @@
 use super::{accounting, Block, BlockDriver, Context, Entry, ProtocolState, Round, Step};
-use crate::ksummarization::{witness, Partition};
+use crate::ksummarization::{
+    abstraction::{Exit, Tracker},
+    crossing::{Candidates, Crossing, Plan},
+    Partition,
+};
 use crate::Config;
 use indexmap::IndexSet;
 use std::fmt::Debug;
@@ -14,10 +18,12 @@ pub struct BlockStats {
     pub inputs: usize,
     /// Inputs answered from a previously computed block summary.
     pub cache_hits: usize,
+    /// Cache hits served by a summary discovered at another round offset.
+    pub translated_hits: usize,
     /// Actual calls to Must. One uncached input may require zero or more plans.
     pub verifications: usize,
-    /// Verifications that required a particular crossing receiver.
-    pub witness_plans: usize,
+    /// Verifications of an explicit assignment of crossing receivers.
+    pub crossing_plans: usize,
     /// Completed block executions before merging equal states.
     pub execs: usize,
     /// States passed to the next block or returned at the final cut.
@@ -46,7 +52,7 @@ pub struct BlockExploration<S, R> {
     /// Locally blocked attempts, including protocol assumptions. A wait in an
     /// isolated block need not be a deadlock of the full protocol.
     pub blocked: usize,
-    /// Attempts rejected by the crossing mask or a witness requirement.
+    /// Attempts rejected because a worker could no longer satisfy the plan.
     pub pruned: usize,
     /// Per-block counts in execution order.
     pub blocks: Vec<BlockStats>,
@@ -62,6 +68,11 @@ impl<S, R> BlockExploration<S, R> {
     pub fn cache_hits(&self) -> usize {
         self.blocks.iter().map(|b| b.cache_hits).sum()
     }
+}
+
+enum ReceiverSelection<R> {
+    Fixed(Arc<Plan<R>>),
+    WithinMust(Candidates<R>),
 }
 
 impl<R: Round> BlockDriver<R> {
@@ -83,7 +94,11 @@ impl<R: Round> BlockDriver<R> {
     {
         let step = Arc::new(step);
         self.compose(initial, &[block], |inputs, work| {
-            self.verify_inputs::<Vec<_>, _, _>(&config, inputs, work, &step, None)
+            let crossings = Crossing::internal(&self.axis, &work.block);
+            self.verify_inputs::<Vec<_>, _, _>(&config, inputs, work, &step, &crossings, false)
+                .into_iter()
+                .map(|exit| exit.joint)
+                .collect()
         })
     }
 
@@ -107,7 +122,11 @@ impl<R: Round> BlockDriver<R> {
     {
         let step = Arc::new(step);
         self.compose(initial, self.blocks(partition), |inputs, work| {
-            self.verify_inputs::<Vec<_>, _, _>(&config, inputs, work, &step, None)
+            let crossings = Crossing::internal(&self.axis, &work.block);
+            self.verify_inputs::<Vec<_>, _, _>(&config, inputs, work, &step, &crossings, false)
+                .into_iter()
+                .map(|exit| exit.joint)
+                .collect()
         })
     }
 
@@ -135,7 +154,11 @@ impl<R: Round> BlockDriver<R> {
     {
         let step = Arc::new(step);
         self.compose(initial, self.blocks(partition), |inputs, work| {
-            self.verify_inputs::<IndexSet<_>, _, _>(&config, inputs, work, &step, None)
+            let crossings = Crossing::internal(&self.axis, &work.block);
+            self.verify_inputs::<IndexSet<_>, _, _>(&config, inputs, work, &step, &crossings, false)
+                .into_iter()
+                .map(|exit| exit.joint)
+                .collect()
         })
     }
 
@@ -192,58 +215,64 @@ impl<R: Round> BlockDriver<R> {
                 + 'static
                 + ?Sized,
         >,
-        pivot: Option<witness::Pivot<R>>,
-    ) -> Vec<ProtocolState<S, R>>
+        crossings: &[Crossing<R>],
+        track_moves: bool,
+    ) -> Vec<Exit<S, R>>
     where
         S: Clone + Debug + PartialEq + Send + 'static,
         M: Clone + Debug + PartialEq + Send + 'static,
-        Exits: Default
-            + Extend<ProtocolState<S, R>>
-            + IntoIterator<Item = ProtocolState<S, R>>
-            + Send
-            + 'static,
+        Exits: Default + Extend<Exit<S, R>> + IntoIterator<Item = Exit<S, R>> + Send + 'static,
     {
         let exits = Arc::new(Mutex::new(Exits::default()));
         let block = work.block.clone();
-        let mut verify = |input: ProtocolState<S, R>, plan: Option<witness::Plan<R>>| {
+        let mut verify = |input: &ProtocolState<S, R>, selection: ReceiverSelection<R>| {
             work.verifications += 1;
-            work.witness_plans += usize::from(plan.is_some());
-            let initial = Mutex::new(input);
+            work.crossing_plans += usize::from(
+                matches!(selection, ReceiverSelection::Fixed(_)) && !crossings.is_empty(),
+            );
+            let initial = Mutex::new(input.clone());
             let driver = self.clone();
             let step = step.clone();
             let block = block.clone();
             let output = exits.clone();
-            let (stats, pruned) = accounting::verify_runs(config, false, move || {
+            let (stats, pruned) = accounting::verify_runs(config, 0, move || {
                 let state = initial.lock().unwrap().clone();
                 let step = step.clone();
-                let tracker = plan.map(|p| Arc::new(witness::Replay::new(p)));
-                let worker = tracker.clone();
-                let exit = driver.run_from(state, block.clone(), move |s, r, entry, ctx| {
-                    let Some(guard) = &worker else {
-                        return step(s, r, entry, ctx);
-                    };
-                    let pid = ctx.pid();
-                    if !guard.allows_entry(pid, r, &entry) {
-                        return Step::Return;
+                let moves = track_moves.then(|| Tracker::new(state.processes.len()));
+                let recorder = moves.clone();
+                let run = move |s: &mut S, r: R, entry: Entry<R, M>, ctx: &mut Context<S, R, M>| {
+                    let action = step(s, r, entry, ctx);
+                    match &recorder {
+                        Some(recorder) => recorder.record(ctx.pid(), r, action),
+                        None => action,
                     }
-                    guard.restrict(pid, r, step(s, r, entry, ctx))
-                });
-                if let Some(guard) = tracker {
-                    guard.finish();
-                }
-                output.lock().unwrap().extend(std::iter::once(exit));
+                };
+                let plan = match &selection {
+                    ReceiverSelection::Fixed(plan) => plan.clone(),
+                    ReceiverSelection::WithinMust(candidates) => Arc::new(candidates.choose()),
+                };
+                let exit = driver.run_input(state, block.end, plan, run);
+                output
+                    .lock()
+                    .unwrap()
+                    .extend(std::iter::once(Exit::new(exit, moves)));
             });
             work.execs += stats.execs;
             work.blocked += stats.block - pruned;
             work.pruned += pruned;
         };
         for input in inputs {
-            if let Some(pivot) = pivot {
-                for plan in pivot.plans(&self.axis, &block, &input) {
-                    verify(input.clone(), Some(plan));
-                }
+            let Some(candidates) = Candidates::new(crossings, &self.axis, &block, &input) else {
+                continue;
+            };
+            if !crossings.is_empty() && !config.predetermined_choices.is_empty() {
+                // Keep one Must verification so first-use thread indices of
+                // named choices remain frozen across all receiver assignments.
+                verify(&input, ReceiverSelection::WithinMust(candidates));
             } else {
-                verify(input, None);
+                for plan in candidates.plans() {
+                    verify(&input, ReceiverSelection::Fixed(Arc::new(plan)));
+                }
             }
         }
         let retained = std::mem::take(&mut *exits.lock().unwrap());

@@ -1,6 +1,7 @@
 //! Reuse exact block transitions across partitions of one bounded protocol.
 
-use super::witness::Pivot;
+use super::abstraction::{Abstraction, Exit, Origin};
+use super::crossing::Crossing;
 use super::{
     Block, BlockDriver, BlockExploration, Context, Entry, Partition, ProtocolState, Round, Step,
 };
@@ -16,9 +17,12 @@ use std::sync::Arc;
 type StepFn<S, R, M> =
     dyn Fn(&mut S, R, Entry<R, M>, &mut Context<S, R, M>) -> Step<S, R, M> + Send + Sync;
 
-// Each value contains distinct exits in discovery order. Once a verification
-// has finished, there is no need to retain the set's hash index.
-type SummaryTable<S, R> = HashMap<(Block, ProtocolState<S, R>), Vec<ProtocolState<S, R>>>;
+struct Summary<S, R> {
+    origin: Option<Origin>,
+    exits: Vec<Exit<S, R>>,
+}
+
+type SummaryTable<S, R> = HashMap<(Block, ProtocolState<S, R>), Summary<S, R>>;
 
 /// Explore partitions with a shared table of exact block summaries.
 ///
@@ -57,7 +61,7 @@ type SummaryTable<S, R> = HashMap<(Block, ProtocolState<S, R>), Vec<ProtocolStat
 /// let closed = summaries.explore_partition(&split.partitions(0).next().unwrap());
 /// assert_eq!((closed.must_runs(), closed.cache_hits()), (3, 0));
 /// let crossed = summaries.explore_partition(&split.partitions(1).next().unwrap());
-/// assert_eq!((crossed.must_runs(), crossed.cache_hits()), (1, 1));
+/// assert_eq!((crossed.must_runs(), crossed.cache_hits()), (2, 1));
 /// assert_eq!(crossed.outcomes.len(), 1);
 /// ```
 pub struct SummaryExplorer<S, R: Round, M> {
@@ -66,7 +70,8 @@ pub struct SummaryExplorer<S, R: Round, M> {
     initial: ProtocolState<S, R>,
     step: Arc<StepFn<S, R, M>>,
     table: SummaryTable<S, R>,
-    pivots: Option<HashMap<Block, Pivot<R>>>,
+    abstraction: Option<Abstraction>,
+    crossings: HashMap<Block, Vec<Crossing<R>>>,
     #[cfg(feature = "symbolic")]
     feasibility: Option<BlockFeasibility>,
 }
@@ -102,31 +107,32 @@ where
             initial,
             step: Arc::new(step),
             table: HashMap::new(),
-            pivots: None,
+            abstraction: None,
+            crossings: HashMap::new(),
             #[cfg(feature = "symbolic")]
             feasibility: None,
         }
     }
 
-    /// Split each multi-position block by the least PID that receives
-    /// across a chosen internal boundary. Each candidate gets a separate
-    /// verification. Other PIDs may cross too, and all internal boundaries
-    /// still have to be covered. Cache the union of the resulting joint states.
+    /// Reuse a block at another offset of one coordinate on the split axis.
+    /// All PID-ordered local states, relative rounds and statuses still matter.
+    /// Outgoing actions are evaluated at the new offset under the real bounds.
     ///
-    /// By default the first internal boundary is used. With a symbolic
-    /// reception rule, prefer a crossing guaranteed to span more boundaries.
-    /// This can reduce rejected work but may add work on small blocks.
-    /// Like summary reuse, this targets completed joint states. It can change
-    /// which incomplete attempts, callbacks and assertions are observed.
-    /// With per-thread predetermined choices, use ordinary verification
-    /// because Must indexes those choices by the order of first use. Global
-    /// predetermined choices are independent of this order.
-    pub fn with_witnesses(mut self) -> Self {
+    /// # Protocol requirement
+    ///
+    /// Opt in only when shifting this coordinate preserves the protocol's
+    /// choices, messages, state updates and reception rule. Local state is
+    /// copied unchanged, so recording the absolute coordinate in a log
+    /// violates this requirement. Explicit jump targets must shift by the
+    /// same amount.
+    /// The explorer cannot infer translation invariance from Rust callbacks.
+    /// Blocks spanning a carry to an outer coordinate always use exact keys.
+    pub fn with_round_abstraction(mut self, dimension: R::Dim) -> Self {
         assert!(
-            self.is_empty() && self.pivots.is_none(),
-            "enable witnesses once, before exploring partitions"
+            self.is_empty() && self.abstraction.is_none(),
+            "set round abstraction once, before exploring partitions"
         );
-        self.pivots = Some(HashMap::new());
+        self.abstraction = Some(Abstraction::new(self.driver.axis(), dimension));
         self
     }
 
@@ -179,23 +185,6 @@ where
         self.table.is_empty()
     }
 
-    fn pivot_for(&mut self, block: &Block) -> Option<Pivot<R>> {
-        if block.len() == 1 || !self.config.predetermined_choices.is_empty() {
-            return None;
-        }
-        let pivots = self.pivots.as_mut()?;
-        let pivot = pivots.entry(block.clone()).or_insert_with(|| {
-            let choice = (block.start + 1, block.start);
-            #[cfg(feature = "symbolic")]
-            let choice = self
-                .feasibility
-                .as_mut()
-                .map_or(choice, |f| f.witness_pivot(block));
-            Pivot::new(self.driver.axis(), choice.0, choice.1)
-        });
-        Some(*pivot)
-    }
-
     /// Start at the original joint state and reuse summaries from earlier calls.
     /// Only misses contribute to execution, blocked and pruned counts.
     pub fn explore_partition(&mut self, partition: &Partition) -> BlockExploration<S, R> {
@@ -218,28 +207,59 @@ where
             if inputs.is_empty() {
                 return Vec::new();
             }
-            let pivot = self.pivot_for(&work.block);
+            let crossings = self.crossings.entry(work.block.clone()).or_insert_with(|| {
+                #[cfg(feature = "symbolic")]
+                if let Some(analysis) = &mut self.feasibility {
+                    return analysis
+                        .crossings(&work.block)
+                        .into_iter()
+                        .map(|(b, latest)| Crossing::new(driver.axis(), b, latest))
+                        .collect();
+                }
+                Crossing::internal(driver.axis(), &work.block)
+            });
             let mut exits = IndexSet::new();
             for input in inputs {
-                let successors = match self.table.entry((work.block.clone(), input)) {
+                let mut key = (work.block.clone(), input.clone());
+                let origin = self
+                    .abstraction
+                    .and_then(|a| a.normalize(driver.axis(), &mut key.0, &mut key.1));
+                let summary = match self.table.entry(key) {
                     TableEntry::Occupied(entry) => {
                         work.cache_hits += 1;
                         entry.into_mut()
                     }
                     TableEntry::Vacant(entry) => {
-                        // Combine all plans for this one input before publishing
-                        // the summary. Even an empty result is final.
+                        // Only the key is relative. Verify the concrete input,
+                        // including its actual stamps and end-of-run bounds.
                         let outputs = driver.verify_inputs::<IndexSet<_>, _, _>(
                             &self.config,
-                            [entry.key().1.clone()],
+                            [input.clone()],
                             work,
                             &self.step,
-                            pivot,
+                            crossings,
+                            origin.is_some(),
                         );
-                        entry.insert(outputs)
+                        entry.insert(Summary {
+                            origin,
+                            exits: outputs,
+                        })
                     }
                 };
-                exits.extend(successors.iter().cloned());
+                if summary.origin == origin {
+                    exits.extend(summary.exits.iter().map(|exit| exit.joint.clone()));
+                } else {
+                    work.translated_hits += 1;
+                    let from = summary.origin.expect("relative entry");
+                    let to = origin.expect("relative lookup");
+                    exits.extend(
+                        summary
+                            .exits
+                            .iter()
+                            .cloned()
+                            .map(|exit| exit.translate(driver.axis().bounds(), &input, from, to)),
+                    );
+                }
             }
             exits.into_iter().collect()
         })

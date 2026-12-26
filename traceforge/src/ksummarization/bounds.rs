@@ -75,7 +75,7 @@ impl<R: Round> Bounds<R> {
         self.advance_index(round, R::dim_index(dim))
     }
 
-    fn advance_index(&self, round: R, dim: usize) -> Option<R> {
+    pub(super) fn advance_index(&self, round: R, dim: usize) -> Option<R> {
         let mut indices = round.indices();
         if dim >= indices.len() || !self.contains_indices(&indices) {
             return None;

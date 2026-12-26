@@ -65,23 +65,26 @@ impl BlockFeasibility {
         self.solver.check_with(&crosses) == z3::SatResult::Unsat
     }
 
-    /// Return a boundary and a conservative upper bound on its source
-    /// position. Prefer a crossing that necessarily covers the most cuts,
-    /// breaking ties in favor of the earliest boundary. Called only after
-    /// checking that the block has no impossible internal boundaries.
-    pub(in crate::ksummarization) fn witness_pivot(&mut self, block: &Block) -> (usize, usize) {
-        let mut best = block.start + 1;
-        let mut width = 1;
-        for b in block.start + 2..block.end {
-            // A crossing from [b-width, b) would prevent a strict improvement.
-            // Each UNSAT grows the guaranteed width, so the total number of
-            // extra queries is linear. Unknown never excludes a source.
-            while b - width > block.start && self.impossible_crossing(b - width, b, block.end) {
-                best = b;
-                width += 1;
+    /// For a feasible block, return the boundaries that need a receiver,
+    /// paired with conservative upper bounds on their source positions.
+    /// Both positions are absolute and the pairs are in ascending order.
+    pub(in crate::ksummarization) fn crossings(&mut self, block: &Block) -> Vec<(usize, usize)> {
+        let mut crossings = Vec::new();
+        let mut boundary = block.end - 1;
+        while boundary > block.start {
+            let mut latest = boundary - 1;
+            // Only UNSAT excludes a source. Even an earlier boundary may
+            // be crossed by a message from the very end of this block.
+            while latest > block.start && self.impossible_crossing(latest, boundary, block.end) {
+                latest -= 1;
             }
+            crossings.push((boundary, latest));
+            // Every crossing of this boundary also crosses latest+1 through
+            // boundary. Skipping those cuts keeps the query count linear.
+            boundary = latest;
         }
-        (best, best - width)
+        crossings.reverse();
+        crossings
     }
 
     /// Check all the blocks before starting the first one. Any impossible
@@ -98,8 +101,8 @@ impl BlockFeasibility {
             .find_map(|block| self.impossible_boundary(block.clone()))
     }
 
-    /// Number of Z3 queries since construction. Cached blocks and singleton
-    /// blocks cost no further queries.
+    /// Number of Z3 queries since construction, including receiver planning.
+    /// Cached feasibility decisions and singleton blocks need no queries.
     pub fn checks(&self) -> usize {
         self.checks
     }
@@ -121,14 +124,26 @@ mod tests {
     }
 
     #[test]
-    fn witness_pivot_uses_the_widest_guaranteed_crossing_and_breaks_ties_early() {
+    fn crossings_skip_only_cuts_implied_by_a_later_crossing() {
         let axis = Axis::new(Bounds::new([6]), StampDim::Phase);
         let mut analysis = BlockFeasibility::new(&axis, selective_policy());
         // Across cut 2 only position 0 can receive. Position 2 is a
         // possible receiver for cut 3, so we cannot require 0 -> 3.
-        assert_eq!(analysis.witness_pivot(&(0..4)), (2, 0));
-        assert_eq!(analysis.witness_pivot(&(0..5)), (2, 0));
-        assert_eq!(analysis.witness_pivot(&(0..6)), (5, 2));
-        assert_eq!(analysis.witness_pivot(&(2..6)), (5, 2));
+        assert_eq!(analysis.crossings(&(0..4)), [(2, 0), (3, 2)]);
+        assert_eq!(analysis.crossings(&(0..6)), [(2, 0), (5, 2)]);
+        assert_eq!(analysis.crossings(&(2..6)), [(5, 2)]);
+        assert!(analysis.crossings(&(2..3)).is_empty());
+    }
+
+    #[reception]
+    fn from_last(local: Stamp, remote: Stamp) -> bool {
+        remote > local && remote.phase == 3
+    }
+
+    #[test]
+    fn earlier_cuts_can_still_receive_from_the_last_position() {
+        let axis = Axis::new(Bounds::new([4]), StampDim::Phase);
+        let mut analysis = BlockFeasibility::new(&axis, from_last_policy());
+        assert_eq!(analysis.crossings(&(0..4)), [(1, 0), (2, 1), (3, 2)]);
     }
 }

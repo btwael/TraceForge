@@ -11,7 +11,9 @@ mod state;
 pub use explore::{BlockExploration, BlockStats};
 pub use state::{ProcessState, ProtocolState};
 
-use super::{backend, split::accounting, Axis, Context, Entry, Next, Round, Status, Step};
+use super::crossing::{Candidates, Crossing, Plan};
+use super::{backend, split::accounting, Axis, Context, Entry, Next, Pid, Round, Status, Step};
+use crate::ConsType;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -76,7 +78,8 @@ impl<R: Round> BlockDriver<R> {
     /// The output contains each process's actual next round, even if a jump
     /// skipped several positions. Only global bounds produce [`Status::Cutoff`].
     /// Every internal boundary must be crossed by at least one selected
-    /// message. Missing crossings fail an assumption and yield no successor.
+    /// message. The launcher chooses a receiver for each internal boundary.
+    /// Workers that cannot satisfy their assigned crossings stop locally.
     ///
     /// # Panics
     ///
@@ -96,18 +99,83 @@ impl<R: Round> BlockDriver<R> {
         M: Clone + Debug + PartialEq + Send + 'static,
     {
         self.validate(&initial, &block);
+        let crossings = Crossing::internal(&self.axis, &block);
+        let Some(candidates) = Candidates::new(&crossings, &self.axis, &block, &initial) else {
+            accounting::reject();
+        };
+        let plan = candidates.choose();
+        self.run_input(initial, block.end, Arc::new(plan), step)
+    }
+
+    fn run_input<S, M>(
+        &self,
+        initial: ProtocolState<S, R>,
+        end: usize,
+        plan: Arc<Plan<R>>,
+        step: impl Fn(&mut S, R, Entry<R, M>, &mut Context<S, R, M>) -> Step<S, R, M>
+            + Send
+            + Sync
+            + 'static,
+    ) -> ProtocolState<S, R>
+    where
+        S: Clone + Debug + PartialEq + Send + 'static,
+        M: Clone + Debug + PartialEq + Send + 'static,
+    {
         let count = initial.processes.len();
         // Transfer each state to exactly one worker without requiring S: Sync.
         let inputs = Mutex::new(initial.processes.into_iter().map(Some).collect::<Vec<_>>());
-        let crossed = Arc::new(Mutex::new(vec![false; block.len() - 1]));
-        let hits = crossed.clone();
-        let axis = self.axis.clone();
-        let upper = (block.end < axis.size()).then(|| axis.threshold(block.end));
+        self.run_planned(
+            count,
+            move |pid| inputs.lock().unwrap()[pid].take().unwrap(),
+            end,
+            plan,
+            step,
+        )
+    }
 
+    // Whole partitions start all processes together and enforce cuts on
+    // reception. Isolated blocks stop before executing the first round past end.
+    pub(super) fn run_planned<S, M>(
+        &self,
+        count: usize,
+        init: impl Fn(Pid) -> ProcessState<S, R> + Send + Sync + 'static,
+        end: usize,
+        plan: Arc<Plan<R>>,
+        step: impl Fn(&mut S, R, Entry<R, M>, &mut Context<S, R, M>) -> Step<S, R, M>
+            + Send
+            + Sync
+            + 'static,
+    ) -> ProtocolState<S, R>
+    where
+        S: Clone + Debug + PartialEq + Send + 'static,
+        M: Clone + Debug + PartialEq + Send + 'static,
+    {
+        let bounds = self.axis.bounds().clone();
+        let upper = (end < self.axis.size()).then(|| self.axis.threshold(end));
+        let (defer, filter_cuts) = crate::ExecutionState::with(|s| {
+            let must = s.must.borrow();
+            // Per-thread named choices are assigned by first use. Preserve
+            // that order even in a worker that cannot satisfy its plan.
+            let defer = !must.config.predetermined_choices.is_empty();
+            (
+                defer,
+                !defer && matches!(must.config.cons_type, ConsType::Bag | ConsType::FIFO),
+            )
+        });
         let processes = backend::launch(count, move |pid, peers| {
-            let bounds = axis.bounds();
-            let mut process = inputs.lock().unwrap()[pid].take().unwrap();
+            let mut process = init(pid);
             let mut entry = Entry::Normal;
+            let mut rejected = false;
+            let mut enforce = |allowed: bool| {
+                if !allowed {
+                    if !defer {
+                        accounting::reject();
+                    }
+                    // This worker might suspend before reaching its return.
+                    accounting::mark_rejected();
+                    rejected = true;
+                }
+            };
             while process.status.is_none() && upper.is_none_or(|limit| process.round < limit) {
                 let r = process.round;
                 let mut ctx = Context::new(pid, r, peers);
@@ -116,17 +184,27 @@ impl<R: Round> BlockDriver<R> {
                     Step::Advance(dim) => Next::Advance(dim),
                     Step::Jump(target) => Next::Jump(target),
                     Step::Return => Next::Return,
-                    Step::Collect(request) => {
+                    Step::Collect(mut request) => {
+                        // Only trim an optional inbox when the cut removes a
+                        // suffix of each channel. Preserve mandatory waits.
+                        if filter_cuts && request.spec.min == 0 {
+                            if let Some(cut) = plan.receive_limit(pid, r) {
+                                let accepts = request.spec.accepts;
+                                request.spec.accepts = Box::new(move |local, remote| {
+                                    remote < cut && accepts(local, remote)
+                                });
+                            }
+                        }
                         let batch = backend::collect(r, request.spec);
                         if let Some(target) = batch.max_round().filter(|&t| t > r) {
-                            // The largest selected stamp covers the union of
-                            // the crossing intervals of all messages in the batch.
-                            let from = axis.position(r) - block.start;
-                            let to = axis.position(target) - block.start;
-                            hits.lock().unwrap()[from..to].fill(true);
+                            enforce(plan.allows_receive(pid, r, target));
                             process.round = target;
                             entry = Entry::CatchUp(batch);
                             continue;
+                        }
+                        // Every ordinary continuation leaves the current round.
+                        if !defer && plan.required_now(pid, r) {
+                            accounting::reject();
                         }
                         (request.otherwise)(&mut process.state, batch)
                     }
@@ -140,26 +218,26 @@ impl<R: Round> BlockDriver<R> {
                     }
                     Next::Return => {
                         process.status = Some(Status::Returned);
-                        break;
+                        None
                     }
                 };
+                enforce(plan.allows_local(pid, r, target));
                 let Some(target) = target else {
-                    process.status = Some(Status::Cutoff);
+                    process.status.get_or_insert(Status::Cutoff);
                     break;
                 };
                 process.round = target;
                 entry = Entry::Normal;
             }
+            if rejected {
+                accounting::reject();
+            }
             process
         });
-        // All protocol events are now fixed. Models such as Mailbox can
-        // discard a candidate at this point. It must neither escape as a
-        // checkpoint nor be charged as a partition rejection.
+        // Models such as Mailbox may discard an inconsistent candidate.
+        // Never publish one as a reachable checkpoint.
         if !crate::ExecutionState::with(|s| s.must.borrow().is_consistent()) {
             crate::assume!(false);
-        }
-        if crossed.lock().unwrap().contains(&false) {
-            accounting::reject();
         }
         ProtocolState { processes }
     }
