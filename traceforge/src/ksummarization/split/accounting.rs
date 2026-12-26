@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 const REJECTED: &str = "traceforge::ksummarization::rejected";
 const COMPLETE: &str = "traceforge::ksummarization::mask_complete";
 
-pub(super) fn reject() -> ! {
+pub(in crate::ksummarization) fn reject() -> ! {
     crate::cover!(REJECTED);
     crate::assume!(false);
     unreachable!("a failed assumption cannot resume")
@@ -58,22 +58,32 @@ pub(super) fn verify(
     partition: Partition,
     run: impl Fn() + Send + Sync + 'static,
 ) -> PartitionStats {
-    let mut config = config.clone();
-    let pruned = Arc::new(AtomicUsize::new(0));
-    // Config clones normally share their callback list. Isolate this partition's
-    // observer from subsequent partitions and any direct runs using the original.
-    let observer = Observer {
-        needs_crossings: partition.k() > 0,
-        pruned: pruned.clone(),
-        original: config.callbacks,
-    };
-    config.callbacks = Arc::new(Mutex::new(vec![Box::new(observer)]));
-    let stats = crate::verify(config, run);
-    let pruned = pruned.load(Ordering::Relaxed);
+    let (stats, pruned) = verify_runs(config, partition.k() > 0, run);
     PartitionStats {
         partition,
         execs: stats.execs,
         block: stats.block - pruned,
         pruned,
     }
+}
+
+/// Whole partitions classify incomplete deadlocks by their crossing mask.
+/// Single blocks keep local stalls separate from rejected completed attempts.
+pub(in crate::ksummarization) fn verify_runs(
+    config: &Config,
+    require_complete_mask: bool,
+    run: impl Fn() + Send + Sync + 'static,
+) -> (crate::Stats, usize) {
+    let mut config = config.clone();
+    let pruned = Arc::new(AtomicUsize::new(0));
+    // Config clones normally share their callback list. Isolate this partition's
+    // observer from subsequent partitions and any direct runs using the original.
+    let observer = Observer {
+        needs_crossings: require_complete_mask,
+        pruned: pruned.clone(),
+        original: config.callbacks,
+    };
+    config.callbacks = Arc::new(Mutex::new(vec![Box::new(observer)]));
+    let stats = crate::verify(config, run);
+    (stats, pruned.load(Ordering::Relaxed))
 }

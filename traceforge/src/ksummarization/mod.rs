@@ -3,6 +3,8 @@
 //! Use [`Driver::run`] inside [`crate::verify`] for direct exploration.
 //! [`SplitExplorer`] accepts the same initialization and step functions and
 //! starts a separate verification for each [`Partition`].
+//! [`BlockDriver::run_from`] executes a single block from a [`ProtocolState`].
+//! [`BlockDriver::explore_from`] gathers all completed successors of that block.
 //!
 //! A split uses the prefix of the round through the chosen dimension. For an
 //! `(epoch, view, phase)` round, splitting by view groups all phases of an
@@ -19,6 +21,7 @@
 
 mod axis;
 mod backend;
+mod block;
 mod bounds;
 mod collect;
 mod context;
@@ -29,6 +32,7 @@ mod round;
 mod split;
 
 pub use axis::Axis;
+pub use block::{Block, BlockDriver, BlockExploration, ProcessState, ProtocolState};
 pub use bounds::Bounds;
 pub use collect::{Collect, CollectRequest};
 pub use context::Context;

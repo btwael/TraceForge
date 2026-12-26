@@ -12,7 +12,11 @@
 //! partitions whose longest block contains k + 1 consecutive phases.
 
 use traceforge::ksummarization::*;
-use traceforge::{nondet, verify, BranchingStrategy, Config};
+use traceforge::{nondet, verify, Config};
+
+#[cfg(test)]
+#[path = "async_leader_election/blocks.rs"]
+mod blocks;
 
 const N: usize = 3;
 
@@ -32,8 +36,6 @@ struct LeaderRound {
 struct State {
     leader: Option<Pid>,
     log: Vec<(usize, Pid)>,
-    #[cfg(test)]
-    trace: tests::Trace,
 }
 
 fn step<const STRICT: bool>(
@@ -45,8 +47,6 @@ fn step<const STRICT: bool>(
     // A listener can land in either phase. The proposal has already been
     // consumed and cannot be counted a second time towards an Ack quorum.
     if let Entry::CatchUp(batch) = entry {
-        #[cfg(test)]
-        state.trace.receive(&batch);
         state.leader = Some(batch[0].payload);
         if round.phase == Phase::New {
             return Step::Tick;
@@ -56,10 +56,6 @@ fn step<const STRICT: bool>(
     match round.phase {
         Phase::New => {
             if nondet() {
-                #[cfg(test)]
-                {
-                    state.trace.proposed = true;
-                }
                 let me = ctx.pid();
                 state.leader = Some(me);
                 // The reference protocol sends to itself as well as its peers.
@@ -76,8 +72,6 @@ fn step<const STRICT: bool>(
                     }
                 })
                 .otherwise(|state, batch| {
-                    #[cfg(test)]
-                    state.trace.receive(&batch);
                     state.leader = batch.first().map(|message| message.payload);
                     Next::Tick
                 })
@@ -94,8 +88,6 @@ fn step<const STRICT: bool>(
             // A timeout or disagreement is legal and leaves the log unchanged.
             ctx.collect(0, N - 1, |local, remote| remote == local)
                 .otherwise(move |state, batch| {
-                    #[cfg(test)]
-                    state.trace.receive(&batch);
                     if batch.len() > N / 2 && batch.iter().all(|m| m.payload == leader) {
                         state.log.push((round.ballot + 1, leader));
                     }

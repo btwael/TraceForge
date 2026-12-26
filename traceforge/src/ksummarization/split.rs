@@ -1,6 +1,6 @@
 //! Explore exact block partitions with the original asynchronous driver.
 
-mod accounting;
+pub(super) mod accounting;
 mod partition;
 
 pub use partition::Partition;
