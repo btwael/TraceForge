@@ -18,6 +18,8 @@ pub struct BlockStats {
     pub inputs: usize,
     /// Inputs answered from a previously computed block summary.
     pub cache_hits: usize,
+    /// Cache hits served by a summary stored under a different PID labelling.
+    pub symmetry_hits: usize,
     /// Cache hits served by a summary discovered at another round offset.
     pub translated_hits: usize,
     /// Actual calls to Must. One uncached input may require zero or more plans.
@@ -67,6 +69,12 @@ impl<S, R> BlockExploration<S, R> {
     /// Previously computed summaries used across all blocks in this result.
     pub fn cache_hits(&self) -> usize {
         self.blocks.iter().map(|b| b.cache_hits).sum()
+    }
+
+    /// Subset of cache hits requiring PID renaming, including any hits
+    /// that also required round translation.
+    pub fn symmetry_hits(&self) -> usize {
+        self.blocks.iter().map(|b| b.symmetry_hits).sum()
     }
 }
 

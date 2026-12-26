@@ -13,6 +13,8 @@
 //! Processes enforce these assignments as they advance through the block.
 //! [`SummaryExplorer::with_round_abstraction`] can
 //! share summaries between translated blocks of a repeating protocol.
+//! [`SummaryExplorer::with_process_symmetry`] can reuse summaries under
+//! process renaming while returning all outcomes in their original labels.
 //! With the `symbolic` feature, `#[reception]` can also supply a symbolic
 //! rule for ruling out impossible partitions before running Must.
 //!
@@ -46,6 +48,7 @@ mod split;
 mod summary;
 #[cfg(feature = "symbolic")]
 mod symbolic;
+mod symmetry;
 
 pub use axis::Axis;
 pub use block::{Block, BlockDriver, BlockExploration, BlockStats, ProcessState, ProtocolState};
@@ -60,6 +63,7 @@ pub use split::{Partition, PartitionExplorer, PartitionStats, SplitExplorer, Spl
 pub use summary::SummaryExplorer;
 #[cfg(feature = "symbolic")]
 pub use symbolic::{BlockFeasibility, Reception, SymRound};
+pub use symmetry::ProcessSymmetry;
 #[cfg(feature = "symbolic")]
 pub use traceforge_macros::reception;
 pub use traceforge_macros::{Round, RoundDimension};

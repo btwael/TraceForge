@@ -9,8 +9,10 @@
 //!     cargo run -p traceforge --example async_leader_election -- 1 --compare
 //!     cargo run --release -p traceforge --example async_leader_election -- 1 --summarize
 //!     cargo run -p traceforge --example async_leader_election -- 1 --summarize --compare
+//!     cargo run -p traceforge --example async_leader_election -- 1 --symmetry --compare
 //!     cargo run -p traceforge --features symbolic --example async_leader_election -- 1 --plan
 //!     cargo run -p traceforge --features symbolic --example async_leader_election -- 1 --prune --compare
+//!     cargo run --release -p traceforge --features symbolic --example async_leader_election -- 2 --prune --symmetry --compare
 //!
 //! The optional argument bounds absolute ballots. Start with one because two
 //! already have over 22 million maximal graphs. By default a listener can
@@ -26,6 +28,9 @@
 //! With the symbolic feature, --plan only checks the reception rules in Z3.
 //! --prune enables summaries and skips impossible partitions. With --prune,
 //! --compare also runs the unpruned summary explorer as a reference.
+//! --symmetry enables summary reuse under process renaming. With --symmetry,
+//! --compare checks the full PID-labelled outcomes against ordinary summaries,
+//! applying --prune to both explorers when requested.
 
 use traceforge::ksummarization::*;
 use traceforge::{nondet, verify, Config};
@@ -51,6 +56,17 @@ struct LeaderRound {
 struct State {
     leader: Option<Pid>,
     log: Vec<(usize, Pid)>,
+}
+
+// Every process follows the same protocol and only compares PIDs for equality.
+// Both the current candidate and all recorded leaders follow the PID renaming.
+impl ProcessSymmetry for State {
+    fn rename_pids(&mut self, permutation: &[Pid]) {
+        self.leader = self.leader.map(|pid| permutation[pid]);
+        for (_, leader) in &mut self.log {
+            *leader = permutation[*leader];
+        }
+    }
 }
 
 // A New listener can catch up to any future stamp. Ack is always exact.
@@ -138,6 +154,7 @@ struct Options {
     blocks: bool,
     dedup: bool,
     summarize: bool,
+    symmetry: bool,
     prune: bool,
     plan: bool,
     compare: bool,
@@ -202,6 +219,10 @@ fn main() {
             "--blocks" => options.blocks = true,
             "--dedup" => options.dedup = true,
             "--summarize" => options.summarize = true,
+            "--symmetry" => {
+                options.summarize = true;
+                options.symmetry = true;
+            }
             "--abstract-rounds" => {
                 eprintln!("--abstract-rounds cannot translate absolute ballot numbers in election logs. Use --summarize for exact reuse.");
                 std::process::exit(2);
@@ -226,7 +247,7 @@ fn main() {
             }
             _ => {
                 ballots = arg.parse().expect(
-                    "expected ballots, --strict, --split, --pass k, --blocks, --dedup, --summarize, --plan, --prune or --compare",
+                    "expected ballots, --strict, --split, --pass k, --blocks, --dedup, --summarize, --symmetry, --plan, --prune or --compare",
                 )
             }
         }

@@ -13,6 +13,7 @@ struct Totals {
     must_runs: usize,
     crossing_plans: usize,
     cache_hits: usize,
+    symmetry_hits: usize,
     execs: usize,
     blocked: usize,
     pruned: usize,
@@ -23,19 +24,30 @@ struct Totals {
 }
 
 impl Totals {
-    fn record(&mut self, mode: &str, part: &Partition, result: Exploration) -> HashSet<Joint> {
+    fn record(
+        &mut self,
+        mode: &str,
+        part: &Partition,
+        result: Exploration,
+        show_symmetry: bool,
+    ) -> HashSet<Joint> {
         if let Some(b) = result.impossible_boundary {
             self.skipped += 1;
             println!(
-                "{mode:<6} {:>2}  Skipped {:?}, no reception can cross boundary {b}",
+                "{mode:<7} {:>2}  Skipped {:?}, no reception can cross boundary {b}",
                 part.k(),
                 part.blocks()
             );
         }
         for b in &result.blocks {
             self.crossing_plans += b.crossing_plans;
+            let extra = if show_symmetry {
+                format!(" {:>7}", b.symmetry_hits)
+            } else {
+                String::new()
+            };
             println!(
-                "{mode:<6} {:>2}  {:>3}..{:<3} {:>8} {:>6} {:>7} {:>7} {:>10} {:>10} {:>8} {:>8}",
+                "{mode:<7} {:>2}  {:>3}..{:<3} {:>8} {:>6}{extra} {:>7} {:>7} {:>10} {:>10} {:>8} {:>8}",
                 part.k(),
                 b.block.start,
                 b.block.end,
@@ -51,6 +63,7 @@ impl Totals {
         }
         self.must_runs += result.must_runs();
         self.cache_hits += result.cache_hits();
+        self.symmetry_hits += result.symmetry_hits();
         self.execs += result.execs;
         self.blocked += result.blocked;
         self.pruned += result.pruned;
@@ -109,22 +122,30 @@ pub(super) fn run<const STRICT: bool>(
 
     let driver = BlockDriver::new(explorer.axis().clone());
     let initial = ProtocolState::initial(N, |_| State::default());
-    // Keep the table alive across the entire pass loop, including changes of k.
-    let new_table = || {
-        SummaryExplorer::new(
+    // Keep independent tables across all passes. When comparing symmetry,
+    // both tables use the same reception policy and pruning settings.
+    let new_table = |enabled| {
+        let mut table = SummaryExplorer::new(
             driver.clone(),
             config.clone(),
             initial.clone(),
             step::<STRICT>,
-        )
+        );
+        #[cfg(feature = "symbolic")]
+        if options.prune && (enabled || options.symmetry) {
+            table = table.with_reception(accepts_policy::<STRICT>());
+        }
+        if enabled && options.symmetry {
+            table = table.with_process_symmetry();
+        }
+        table
     };
-    let mut summaries = options.summarize.then(new_table);
-    let mut reference = (options.compare && options.prune).then(new_table);
-    #[cfg(feature = "symbolic")]
-    if options.prune {
-        summaries = summaries.map(|s| s.with_reception(accepts_policy::<STRICT>()));
-    }
-    let setting = if options.prune {
+    let mut summaries = options.summarize.then(|| new_table(true));
+    let mut reference =
+        (options.compare && (options.prune || options.symmetry)).then(|| new_table(false));
+    let setting = if options.symmetry {
+        "Symmetry"
+    } else if options.prune {
         "Prune"
     } else if options.summarize {
         "Reuse"
@@ -138,8 +159,16 @@ pub(super) fn run<const STRICT: bool>(
     if options.summarize {
         println!("Boundary deduplication enabled. Reuse applies across partitions and passes.");
     }
+    let extra = if options.symmetry {
+        println!(
+            "SymHits counts cache hits with a different PID labelling. These are included in Hits."
+        );
+        " SymHits"
+    } else {
+        ""
+    };
     println!(
-        "{setting:<7} k     Block   Inputs   Hits   Plans    Runs  Completed   Retained  Blocked   Pruned"
+        "{setting:<8} k     Block   Inputs   Hits{extra}   Plans    Runs  Completed   Retained  Blocked   Pruned"
     );
     for k in passes {
         for part in explorer.partitions(k) {
@@ -164,7 +193,7 @@ pub(super) fn run<const STRICT: bool>(
                     driver.explore_partition(config.clone(), initial.clone(), &part, step::<STRICT>)
                 };
                 off.elapsed += start.elapsed();
-                Some(off.record("off", &part, result))
+                Some(off.record("off", &part, result, options.symmetry))
             } else {
                 None
             };
@@ -175,7 +204,7 @@ pub(super) fn run<const STRICT: bool>(
                     None => dedup(),
                 };
                 on.elapsed += start.elapsed();
-                let states = on.record("on", &part, result);
+                let states = on.record("on", &part, result, options.symmetry);
                 if let Some(expected) = baseline {
                     assert_eq!(states, expected, "different final states for {part:?}");
                 }
@@ -188,22 +217,48 @@ pub(super) fn run<const STRICT: bool>(
     if enabled || options.compare {
         on.print(setting, "on ");
     }
-    if let Some(table) = summaries {
+    for (mode, totals, table) in [
+        ("off", &off, reference.filter(|_| options.symmetry)),
+        ("on ", &on, summaries),
+    ] {
+        let Some(table) = table else { continue };
+        let prefix = if options.symmetry {
+            format!("Symmetry {mode}   ")
+        } else {
+            String::new()
+        };
         #[cfg(feature = "symbolic")]
         if options.prune {
             println!(
-                "Z3 checks = {}, partitions skipped before Must = {}",
+                "{prefix}Z3 checks = {}, partitions skipped before Must = {}",
                 table.feasibility_checks(),
-                on.skipped
+                totals.skipped
             );
         }
-        println!(
-            "{} cache hits, {} stored summaries",
-            on.cache_hits,
-            table.len()
-        );
+        if options.symmetry {
+            println!(
+                "{prefix}{} total cache hits including {} symmetry hits, {} stored summaries",
+                totals.cache_hits,
+                totals.symmetry_hits,
+                table.len()
+            );
+        } else {
+            println!(
+                "{} cache hits, {} stored summaries",
+                totals.cache_hits,
+                table.len()
+            );
+        }
     }
-    if options.compare {
+    if options.compare && options.symmetry {
+        println!("Agreement holds. All PID-labelled final states match per partition, including leaders, logs, rounds and status.");
+        println!(
+            "Change with symmetry = {:+} Must runs, {:+} completed block executions, {:+} attempts",
+            on.must_runs as i128 - off.must_runs as i128,
+            on.execs as i128 - off.execs as i128,
+            on.attempts() as i128 - off.attempts() as i128
+        );
+    } else if options.compare {
         println!(
             "Same joint final states in every partition. {} completed block executions and {} attempts saved.",
             off.execs as i128 - on.execs as i128,
@@ -217,6 +272,17 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn renaming_updates_current_and_logged_leaders_but_preserves_ballots() {
+        let mut state = State {
+            leader: Some(2),
+            log: vec![(1, 0), (2, 1), (5, 2)],
+        };
+        state.rename_pids(&[2, 0, 1]);
+        assert_eq!(state.leader, Some(1));
+        assert_eq!(state.log, [(1, 2), (2, 0), (5, 1)]);
+    }
 
     #[test]
     fn agreement_checks_earlier_ballots_even_when_current_leaders_match() {
@@ -265,12 +331,16 @@ mod tests {
         let explorer = SplitExplorer::new(N, bounds).split_by(LeaderRoundDim::Phase);
         let driver = BlockDriver::new(explorer.axis().clone());
         let initial = Joint::initial(N, init);
-        let mut summaries = SummaryExplorer::new(
-            driver.clone(),
-            config.clone(),
-            initial.clone(),
-            step::<false>,
-        );
+        let new_table = || {
+            SummaryExplorer::new(
+                driver.clone(),
+                config.clone(),
+                initial.clone(),
+                step::<false>,
+            )
+        };
+        let mut summaries = new_table();
+        let mut symmetric = new_table().with_process_symmetry();
         let mut plain_counts = HashMap::<Joint, usize>::new();
         let mut all_distinct = HashSet::new();
         for (k, completed, terminal, unique) in [(0, 3604, 3581, 80), (1, 1176, 1176, 24)] {
@@ -284,10 +354,11 @@ mod tests {
                 step::<false>,
             );
             let summary = summaries.explore_partition(&part);
+            let renamed = symmetric.explore_partition(&part);
             for result in [&plain, &dedup, &summary] {
                 assert_eq!(result.execs, completed);
                 if k == 0 {
-                    // Every New exit is distinct, so all modes explore every Ack input.
+                    // The 23 New exits are distinct when process labels are fixed.
                     assert_eq!(
                         (result.blocks[0].retained, result.blocks[1].inputs),
                         (23, 23)
@@ -297,9 +368,15 @@ mod tests {
                     assert_eq!(result.blocks[0].crossing_plans, N);
                 }
             }
+            if k == 0 {
+                let ack = &renamed.blocks[1];
+                assert_eq!((ack.inputs, ack.must_runs()), (23, 7));
+                assert_eq!((ack.cache_hits, ack.symmetry_hits), (16, 16));
+                assert_eq!(renamed.symmetry_hits(), 16);
+            }
             assert_eq!(plain.outcomes.len(), terminal);
             let expected = plain.outcomes.iter().collect::<HashSet<_>>();
-            for result in [&dedup, &summary] {
+            for result in [&dedup, &summary, &renamed] {
                 assert_eq!(result.outcomes.len(), unique);
                 assert_eq!(result.outcomes.iter().collect::<HashSet<_>>(), expected);
             }

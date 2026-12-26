@@ -2,6 +2,7 @@
 
 use super::abstraction::{Abstraction, Exit, Origin};
 use super::crossing::Crossing;
+use super::symmetry::{ProcessSymmetry, Relabelling, Rename};
 use super::{
     Block, BlockDriver, BlockExploration, Context, Entry, Partition, ProtocolState, Round, Step,
 };
@@ -22,7 +23,9 @@ struct Summary<S, R> {
     exits: Vec<Exit<S, R>>,
 }
 
-type SummaryTable<S, R> = HashMap<(Block, ProtocolState<S, R>), Summary<S, R>>;
+// A new block has no representative to look up, regardless of how many
+// inputs have already been explored at other blocks.
+type SummaryTable<S, R> = HashMap<Block, HashMap<ProtocolState<S, R>, Summary<S, R>>>;
 
 /// Explore partitions with a shared table of exact block summaries.
 ///
@@ -70,6 +73,7 @@ pub struct SummaryExplorer<S, R: Round, M> {
     initial: ProtocolState<S, R>,
     step: Arc<StepFn<S, R, M>>,
     table: SummaryTable<S, R>,
+    rename: Option<Rename<S>>,
     abstraction: Option<Abstraction>,
     crossings: HashMap<Block, Vec<Crossing<R>>>,
     #[cfg(feature = "symbolic")]
@@ -107,11 +111,41 @@ where
             initial,
             step: Arc::new(step),
             table: HashMap::new(),
+            rename: None,
             abstraction: None,
             crossings: HashMap::new(),
             #[cfg(feature = "symbolic")]
             feasibility: None,
         }
+    }
+
+    /// Share a block summary across simultaneous renamings of all processes.
+    ///
+    /// Exact PID-labelled keys are the default. When enabled, the first
+    /// labelling encountered represents its entire class. On a hit, restore
+    /// every exit to the caller's labels before boundary deduplication.
+    /// Crossing plans still run on concrete inputs and only their union
+    /// is shared. Searching the permutations can take factorial time, so
+    /// this is intended for small process counts.
+    ///
+    /// # Protocol requirement
+    ///
+    /// Renaming PIDs must preserve the set of block transitions, including
+    /// the effects of messages, choices and local assertions. The explorer
+    /// cannot infer this from Rust callbacks. A distinguished coordinator,
+    /// numeric PID tie-breaking or asymmetric per-process choices can
+    /// violate this requirement. See [`ProcessSymmetry`] for the local
+    /// state's contribution to a renaming.
+    pub fn with_process_symmetry(mut self) -> Self
+    where
+        S: ProcessSymmetry,
+    {
+        assert!(
+            self.is_empty() && self.rename.is_none(),
+            "enable process symmetry once, before exploring partitions"
+        );
+        self.rename = Some(S::rename_pids);
+        self
     }
 
     /// Reuse a block at another offset of one coordinate on the split axis.
@@ -178,7 +212,7 @@ where
 
     /// Number of stored block/input pairs, including those with no successors.
     pub fn len(&self) -> usize {
-        self.table.len()
+        self.table.values().map(HashMap::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -220,13 +254,19 @@ where
             });
             let mut exits = IndexSet::new();
             for input in inputs {
-                let mut key = (work.block.clone(), input.clone());
+                let mut block = work.block.clone();
+                let mut key = input.clone();
                 let origin = self
                     .abstraction
-                    .and_then(|a| a.normalize(driver.axis(), &mut key.0, &mut key.1));
-                let summary = match self.table.entry(key) {
+                    .and_then(|a| a.normalize(driver.axis(), &mut block, &mut key));
+                let table = self.table.entry(block).or_default();
+                let labels = self
+                    .rename
+                    .and_then(|rename| Relabelling::resolve(&mut key, table, rename));
+                let summary = match table.entry(key) {
                     TableEntry::Occupied(entry) => {
                         work.cache_hits += 1;
+                        work.symmetry_hits += usize::from(labels.is_some());
                         entry.into_mut()
                     }
                     TableEntry::Vacant(entry) => {
@@ -247,18 +287,25 @@ where
                     }
                 };
                 if summary.origin == origin {
-                    exits.extend(summary.exits.iter().map(|exit| exit.joint.clone()));
+                    exits.extend(summary.exits.iter().map(|exit| match &labels {
+                        Some(labels) => labels.restore(&exit.joint),
+                        None => exit.joint.clone(),
+                    }));
                 } else {
                     work.translated_hits += 1;
                     let from = summary.origin.expect("relative entry");
                     let to = origin.expect("relative lookup");
-                    exits.extend(
-                        summary
-                            .exits
-                            .iter()
-                            .cloned()
-                            .map(|exit| exit.translate(driver.axis().bounds(), &input, from, to)),
-                    );
+                    // Recorded moves use the stored PID order. Translate in
+                    // that order, then restore the caller's process labels.
+                    let stored = labels.as_ref().map(|labels| labels.to_stored(&input));
+                    let source = stored.as_ref().unwrap_or(&input);
+                    exits.extend(summary.exits.iter().cloned().map(|exit| {
+                        let joint = exit.translate(driver.axis().bounds(), source, from, to);
+                        match &labels {
+                            Some(labels) => labels.restore(&joint),
+                            None => joint,
+                        }
+                    }));
                 }
             }
             exits.into_iter().collect()
